@@ -107,45 +107,69 @@ module.exports = class Cache extends Module {
         });
     }
 
+    /**
+     * Seconds until a key written with these options expires, or null for none.
+     *
+     * `options` is a number of seconds (neat-elements passes an element's `cache` setting as is), an object
+     * with `expires`, or nothing; without a usable value the key gets `caches.default.expires`.
+     * `debugCacheTTL` overrides all of them.
+     */
+    getTTL(options) {
+        var candidates = [
+            this.config.debugCacheTTL,
+            options && typeof options === "object" ? options.expires : options,
+            this.config.caches && this.config.caches.default && this.config.caches.default.expires,
+        ];
+
+        for (var candidate of candidates) {
+            var seconds = parseInt(candidate, 10);
+            if (seconds > 0) {
+                return seconds;
+            }
+        }
+
+        return null;
+    }
+
     set(key, val, options) {
         return new Promise((resolve, reject) => {
-            var jsonVal = null;
-
             if (!this.config.enabled || !this.connected) {
                 return resolve(val);
             }
 
-
-            if (typeof val !== "string") {
-                try {
-                    var jsonVal = JSON.stringify(val);
-                } catch (e) {
-                    return reject(e);
-                }
+            // Strings too: get() parses every value it reads.
+            var jsonVal;
+            try {
+                jsonVal = JSON.stringify(val);
+            } catch (e) {
+                return reject(e);
             }
 
-            if (parseInt(options) == options) {
-                options = {
-                    expires: options,
-                };
+            // undefined (or a function) has no JSON form; redis would refuse to store it.
+            if (jsonVal === undefined) {
+                return resolve(val);
             }
 
-            if (this.config.debugCacheTTL) {
-                options.expires = this.config.debugCacheTTL;
-            }
-
-            this.redis.set(key, jsonVal);
-
-            if (options && options.expire) {
-                this.redis.expire(key, options.expires, (err) => {
-                    if (err) {
-                        this.log.error("Error while setting expire time of " + key + " to " + options.expires + ": " + err.toString());
-                    }
-                });
-            }
+            this.write(key, jsonVal, this.getTTL(options));
 
             return resolve(val);
         });
+    }
+
+    /**
+     * Writes value and expiry in one command. Never rejects: the caller does not wait for the write, and
+     * an unhandled rejection ends the process.
+     */
+    async write(key, jsonVal, ttl) {
+        try {
+            if (ttl) {
+                await this.redis.set(key, jsonVal, {EX: ttl});
+            } else {
+                await this.redis.set(key, jsonVal);
+            }
+        } catch (e) {
+            this.log.error("Error while writing cache key " + key + (ttl ? " with expire time " + ttl : "") + ": " + (e && e.toString()));
+        }
     }
 
     clearVarnishCache(path) {
